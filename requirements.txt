@@ -6,4 +6,4 @@ matplotlib
 scikit-learn
 seaborn
 pandas
-opencv-python-headlessopencv-python-headless
+opencv-python-headless

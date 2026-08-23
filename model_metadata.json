@@ -1,0 +1,20 @@
+{
+  "model_name": "MobileNetV2",
+  "input_size": [
+    224,
+    224
+  ],
+  "classes": [
+    "glioma",
+    "meningioma",
+    "notumor",
+    "pituitary"
+  ],
+  "test_accuracy": 0.9018750190734863,
+  "test_loss": 0.5516101717948914,
+  "macro_roc_auc": 0.9811281250000001,
+  "preprocessing": "pixel values / 255.0",
+  "train_images": 4760,
+  "validation_images": 840,
+  "test_images": 1600
+}

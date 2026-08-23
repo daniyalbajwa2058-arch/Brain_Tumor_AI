@@ -1,0 +1,9 @@
+﻿venv/
+__pycache__/
+.ipynb_checkpoints/
+dataset/
+notebook/
+artifacts/
+*.pyc
+efficient_model.keras
+brain_tumor_model.keras

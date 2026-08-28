@@ -594,43 +594,361 @@ def load_model():
         return None
 
 # ============================================================
-# GRAD-CAM FOR MOBILENETV2
+# GRAD-CAM FOR MOBILENETV2 — ROBUST + FOCUSED ATTENTION
 # ============================================================
-def get_grad_cam(model, img_array, pred_index):
-    """Generate Grad-CAM heatmap for MobileNetV2"""
+def _find_nested_backbone(model):
+    preferred_names = ("mobilenet", "efficientnet", "resnet", "densenet", "xception")
+
+    for index, layer in enumerate(model.layers):
+        if isinstance(layer, tf.keras.Model):
+            name = layer.name.lower()
+            if any(key in name for key in preferred_names):
+                return layer, index
+
+    for index, layer in enumerate(model.layers):
+        if isinstance(layer, tf.keras.Model):
+            if any(isinstance(inner, tf.keras.layers.Conv2D) for inner in layer.layers):
+                return layer, index
+
+    return None, None
+
+
+def _find_last_spatial_layer(backbone):
+    preferred = ["out_relu", "Conv_1", "conv_1"]
+
+    for name in preferred:
+        try:
+            layer = backbone.get_layer(name)
+            if len(tuple(layer.output.shape)) == 4:
+                return layer
+        except Exception:
+            pass
+
+    for layer in reversed(backbone.layers):
+        try:
+            shape = tuple(layer.output.shape)
+            if len(shape) == 4 and (
+                isinstance(layer, tf.keras.layers.Conv2D)
+                or "conv" in layer.name.lower()
+                or "relu" in layer.name.lower()
+                or "project" in layer.name.lower()
+                or "expand" in layer.name.lower()
+            ):
+                return layer
+        except Exception:
+            continue
+
+    for layer in reversed(backbone.layers):
+        try:
+            if len(tuple(layer.output.shape)) == 4:
+                return layer
+        except Exception:
+            continue
+
+    return None
+
+
+def _run_classifier_head(model, backbone_index, backbone_features):
+    x = backbone_features
+
+    for layer in model.layers[backbone_index + 1:]:
+        if isinstance(layer, tf.keras.layers.InputLayer):
+            continue
+        try:
+            x = layer(x, training=False)
+        except TypeError:
+            x = layer(x)
+
+    return x
+
+
+def get_grad_cam(model, img_array, pred_index, focus_percentile=70):
+    """
+    Proper Grad-CAM for nested MobileNetV2 plus focused attention filtering.
+
+    Returns a normalized 2D heatmap in range [0, 1].
+    """
     try:
-        last_conv_layer = None
-        for layer in reversed(model.layers):
-            if 'conv' in layer.name and len(layer.output_shape) == 4:
-                last_conv_layer = layer
-                break
-        
+        pred_index = int(pred_index)
+
+        # 1) Detect nested backbone
+        backbone, backbone_index = _find_nested_backbone(model)
+        if backbone is None:
+            raise RuntimeError("Nested CNN backbone not found.")
+
+        # 2) Find last useful feature map
+        last_conv_layer = _find_last_spatial_layer(backbone)
         if last_conv_layer is None:
-            return None
-        
-        grad_model = tf.keras.models.Model(
-            inputs=model.inputs,
-            outputs=[last_conv_layer.output, model.output]
+            raise RuntimeError("No suitable convolutional/spatial layer found.")
+
+        # 3) Build feature extractor
+        feature_model = tf.keras.Model(
+            inputs=backbone.input,
+            outputs=[last_conv_layer.output, backbone.output],
+            name="gradcam_feature_model"
         )
-        
+
+        # 4) Compute gradients for selected class
         with tf.GradientTape() as tape:
-            conv_outputs, predictions = grad_model(img_array)
-            loss = predictions[:, pred_index]
-        
-        grads = tape.gradient(loss, conv_outputs)
-        
+            conv_outputs, backbone_features = feature_model(
+                img_array,
+                training=False
+            )
+
+            tape.watch(conv_outputs)
+
+            predictions = _run_classifier_head(
+                model,
+                backbone_index,
+                backbone_features
+            )
+
+            if len(predictions.shape) != 2:
+                raise RuntimeError(
+                    f"Unexpected classifier output shape: {predictions.shape}"
+                )
+
+            class_score = tf.gather(predictions[0], pred_index)
+
+        grads = tape.gradient(class_score, conv_outputs)
+
         if grads is None:
-            return None
-        
+            raise RuntimeError("No gradients returned for Grad-CAM.")
+
+        # 5) Channel weights
         pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
         conv_outputs = conv_outputs[0]
-        heatmap = conv_outputs @ pooled_grads[..., tf.newaxis]
-        heatmap = tf.squeeze(heatmap)
-        heatmap = tf.maximum(heatmap, 0) / tf.math.reduce_max(heatmap)
-        return heatmap.numpy()
-    
+
+        # 6) Weighted feature map
+        heatmap = tf.reduce_sum(
+            conv_outputs * pooled_grads,
+            axis=-1
+        )
+
+        # Positive evidence only
+        heatmap = tf.nn.relu(heatmap)
+
+        max_val = tf.reduce_max(heatmap)
+        if float(max_val.numpy()) <= 1e-12:
+            raise RuntimeError("Grad-CAM heatmap is empty.")
+
+        heatmap = heatmap / (max_val + 1e-8)
+        heatmap_np = heatmap.numpy().astype(np.float32)
+
+        if not np.all(np.isfinite(heatmap_np)):
+            raise RuntimeError("Invalid values produced in heatmap.")
+
+        # 7) Focus attention by suppressing weak activations
+        percentile_value = np.percentile(
+            heatmap_np,
+            focus_percentile
+        )
+
+        focused = np.where(
+            heatmap_np >= percentile_value,
+            heatmap_np,
+            0.0
+        )
+
+        if focused.max() > 0:
+            focused = focused / focused.max()
+
+        return focused.astype(np.float32)
+
     except Exception as e:
+        st.error(f"❌ Grad-CAM Error: {e}")
+
+        with st.expander("🔧 Grad-CAM diagnostic details"):
+            try:
+                backbone, _ = _find_nested_backbone(model)
+
+                if backbone is not None:
+                    layer = _find_last_spatial_layer(backbone)
+                    st.write("Detected backbone:", backbone.name)
+                    st.write(
+                        "Selected Grad-CAM layer:",
+                        layer.name if layer is not None else "Not found"
+                    )
+                    st.write("Backbone output shape:", backbone.output.shape)
+                else:
+                    st.write("Detected backbone: Not found")
+
+                st.write("Final model output shape:", model.output.shape)
+
+            except Exception as diagnostic_error:
+                st.write("Diagnostic error:", diagnostic_error)
+
         return None
+
+
+def prepare_gradcam_visuals(image, heatmap):
+    """
+    Create clean RGB heatmap and overlay for Streamlit display.
+    """
+    original_rgb = np.array(
+        image.convert("RGB")
+    )
+
+    original_rgb = cv2.resize(
+        original_rgb,
+        IMG_SIZE,
+        interpolation=cv2.INTER_AREA
+    )
+
+    heatmap_resized = cv2.resize(
+        heatmap,
+        IMG_SIZE,
+        interpolation=cv2.INTER_CUBIC
+    )
+
+    heatmap_resized = np.clip(
+        heatmap_resized,
+        0.0,
+        1.0
+    )
+
+    heatmap_uint8 = np.uint8(
+        255 * heatmap_resized
+    )
+
+    # JET gives a clearer cold->hot attention scale.
+    heatmap_bgr = cv2.applyColorMap(
+        heatmap_uint8,
+        cv2.COLORMAP_JET
+    )
+
+    heatmap_rgb = cv2.cvtColor(
+        heatmap_bgr,
+        cv2.COLOR_BGR2RGB
+    )
+
+    # Keep original MRI dominant so anatomy remains visible.
+    overlay_rgb = cv2.addWeighted(
+        original_rgb,
+        0.72,
+        heatmap_rgb,
+        0.28,
+        0
+    )
+
+    return original_rgb, heatmap_rgb, overlay_rgb
+
+
+# ============================================================
+# BRAIN MRI VALIDATION (QUICK SAFETY FILTER)
+# ============================================================
+def validate_brain_mri(image):
+    """
+    Rejects obvious random/non-MRI photos before the tumor model runs.
+    This is a heuristic safety filter, not a medical image-authentication model.
+    """
+    try:
+        rgb = np.array(image.convert("RGB"))
+        if rgb.size == 0:
+            return False, 0
+
+        rgb = cv2.resize(rgb, (224, 224))
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+
+        # MRI scans in this project's dataset are mostly grayscale.
+        channel_spread = np.mean(
+            np.abs(rgb[:, :, 0].astype(np.float32) - rgb[:, :, 1].astype(np.float32))
+            + np.abs(rgb[:, :, 1].astype(np.float32) - rgb[:, :, 2].astype(np.float32))
+        ) / 2.0
+        mean_saturation = float(np.mean(hsv[:, :, 1]))
+
+        h, w = gray.shape
+        bh, bw = int(h * 0.12), int(w * 0.12)
+
+        border = np.concatenate([
+            gray[:bh, :].ravel(),
+            gray[-bh:, :].ravel(),
+            gray[:, :bw].ravel(),
+            gray[:, -bw:].ravel()
+        ])
+
+        border_dark_ratio = float(np.mean(border < 55))
+        border_mean = float(np.mean(border))
+
+        center = gray[
+            int(h * 0.22):int(h * 0.78),
+            int(w * 0.22):int(w * 0.78)
+        ]
+        center_mean = float(np.mean(center))
+
+        _, foreground = cv2.threshold(gray, 35, 255, cv2.THRESH_BINARY)
+        foreground_ratio = float(np.mean(foreground > 0))
+        contrast = float(np.std(gray))
+
+        checks = [
+            channel_spread < 28 and mean_saturation < 65,
+            border_dark_ratio > 0.38,
+            center_mean > border_mean + 8,
+            0.08 < foreground_ratio < 0.82,
+            contrast > 24,
+        ]
+
+        score = sum(checks)
+        return score >= 4, score
+
+    except Exception:
+        return False, 0
+
+
+# ============================================================
+# AI GUIDANCE SYSTEM
+# ============================================================
+def get_ai_guidance(class_label, confidence):
+    """
+    Educational class-specific guidance.
+    Does not diagnose and does not prescribe treatment.
+    """
+    pct = confidence * 100
+
+    guidance = {
+        "Glioma": {
+            "summary": f"The model found an MRI pattern most similar to Glioma ({pct:.1f}% model confidence).",
+            "steps": [
+                "Arrange review by a qualified radiologist, neurologist, or neurosurgeon.",
+                "Keep the MRI images and official radiology report available for specialist review.",
+                "Seek urgent medical care for a new seizure, sudden weakness, loss of consciousness, or a severe rapidly worsening headache."
+            ]
+        },
+        "Meningioma": {
+            "summary": f"The model found an MRI pattern most similar to Meningioma ({pct:.1f}% model confidence).",
+            "steps": [
+                "Discuss the MRI with a qualified radiologist/neurologist or neurosurgeon.",
+                "Follow any clinician-recommended follow-up imaging plan.",
+                "Seek prompt assessment for new seizures, major vision changes, weakness, or worsening neurological symptoms."
+            ]
+        },
+        "Pituitary": {
+            "summary": f"The model found an MRI pattern most similar to Pituitary ({pct:.1f}% model confidence).",
+            "steps": [
+                "Discuss the scan with a clinician; pituitary findings may require specialist assessment.",
+                "A clinician may decide whether hormonal or vision evaluation is appropriate.",
+                "Seek urgent care for sudden severe headache, marked visual loss, collapse, or rapidly worsening symptoms."
+            ]
+        },
+        "No Tumor": {
+            "summary": f"The model classified this MRI as No Tumor ({pct:.1f}% model confidence).",
+            "steps": [
+                "A No Tumor AI result does not rule out every neurological condition or imaging abnormality.",
+                "If symptoms are persistent, severe, or worsening, obtain professional medical assessment.",
+                "Use the official radiology report as the clinical reference rather than this AI output."
+            ]
+        }
+    }
+
+    result = guidance.get(class_label, guidance["No Tumor"])
+    result["safety"] = [
+        "This is an AI pattern-classification result, not a confirmed diagnosis.",
+        "A qualified medical professional should review the original MRI and clinical history.",
+        "Do not start, stop, or change medicines based only on this app."
+    ]
+    return result
+
 
 # ============================================================
 # PREPROCESS IMAGE
@@ -744,7 +1062,7 @@ with tab1:
         st.markdown("""
         <div class="upload-section">
         <p style="color: #b0b8db; margin-bottom: 15px;">
-        Select a brain MRI image in JPG, PNG, or BMP format
+        Select a brain MRI image in JPG, PNG, or BMP format<br><small>Random/non-MRI photos are checked before tumor classification.</small>
         </p>
         </div>
         """, unsafe_allow_html=True)
@@ -760,7 +1078,21 @@ with tab1:
         
         with col1:
             st.image(image, caption="🖼️ Uploaded MRI Scan", use_container_width=True)
-            st.success("✅ Image loaded successfully!")
+            is_valid_mri, mri_score = validate_brain_mri(image)
+
+            if is_valid_mri:
+                st.success(f"✅ Valid Brain MRI detected ({mri_score}/5 checks)")
+                st.caption("Tumor classification is now enabled.")
+            else:
+                st.error("❌ Please upload a valid Brain MRI scan.")
+                st.warning(
+                    "This image does not look like a brain MRI, so the tumor classifier was NOT run."
+                )
+                st.info(
+                    "Random/color photos are rejected before tumor prediction. "
+                    "This quick validator is a safety filter, not a medical diagnostic tool."
+                )
+                st.stop()
         
         # Processing animation
         with col2:
@@ -828,12 +1160,41 @@ with tab1:
             <div class="prediction-card">
                 <div class="prediction-emoji">{emoji}</div>
                 <div class="prediction-class">{class_label}</div>
-                <div class="confidence">Confidence: {confidence*100:.2f}%</div>
+                <div class="confidence">Model Confidence: {confidence*100:.2f}%</div>
             </div>
             """, unsafe_allow_html=True)
         
         st.markdown("---")
         
+        # ============================================================
+        # AI GUIDANCE SYSTEM
+        # ============================================================
+        ai_guidance = get_ai_guidance(class_label, float(confidence))
+
+        st.markdown("""
+        <div class="section-header">
+        🤖 AI Guidance System
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.info(ai_guidance["summary"])
+
+        st.markdown("#### 🛡️ Precautionary Guidance")
+        for item in ai_guidance["steps"]:
+            st.markdown(f"• {item}")
+
+        with st.expander("⚠️ Important AI Safety Notes"):
+            for item in ai_guidance["safety"]:
+                st.markdown(f"• {item}")
+
+        if confidence < 0.70:
+            st.warning(
+                "⚠️ Low model confidence. Treat this result as especially uncertain "
+                "and rely on professional radiology review."
+            )
+
+        st.markdown("---")
+
         # ============================================================
         # CLASS PROBABILITIES
         # ============================================================
@@ -909,50 +1270,80 @@ with tab1:
         # ============================================================
         st.markdown("""
         <div class="section-header">
-        🔥 Explainable AI — Grad-CAM Heatmap
+        🔥 Explainable AI — Grad-CAM Attention
         </div>
         """, unsafe_allow_html=True)
-        
+
         if heatmap is not None:
+            original_rgb, heatmap_rgb, overlay_rgb = prepare_gradcam_visuals(
+                image,
+                heatmap
+            )
+
             col1, col2, col3 = st.columns(3, gap="large")
-            
-            # Original Image
+
+            # Original MRI
             with col1:
                 st.markdown("""
                 <div class="heatmap-container">
                 <div class="heatmap-title">Original MRI</div>
                 """, unsafe_allow_html=True)
-                st.image(image, use_container_width=True)
-                st.markdown("</div>", unsafe_allow_html=True)
-            
-            # Heatmap
+
+                st.image(
+                    original_rgb,
+                    use_container_width=True
+                )
+
+                st.markdown(
+                    "</div>",
+                    unsafe_allow_html=True
+                )
+
+            # Focused Attention Heatmap
             with col2:
                 st.markdown("""
                 <div class="heatmap-container">
-                <div class="heatmap-title">Attention Heatmap</div>
+                <div class="heatmap-title">Focused Attention Heatmap</div>
                 """, unsafe_allow_html=True)
-                fig, ax = plt.subplots(figsize=(6, 6))
-                sns.heatmap(heatmap, cmap='hot', cbar=True, ax=ax, xticklabels=False, yticklabels=False)
-                ax.set_facecolor('#1a1a2e')
-                fig.patch.set_facecolor('#0f0f1e')
-                st.pyplot(fig, use_container_width=True)
-                plt.close()
-                st.markdown("</div>", unsafe_allow_html=True)
-            
-            # Overlay
+
+                st.image(
+                    heatmap_rgb,
+                    caption="Red/Yellow = stronger model attention",
+                    use_container_width=True
+                )
+
+                st.markdown(
+                    "</div>",
+                    unsafe_allow_html=True
+                )
+
+            # AI Focus Overlay
             with col3:
                 st.markdown("""
                 <div class="heatmap-container">
                 <div class="heatmap-title">AI Focus Areas</div>
                 """, unsafe_allow_html=True)
-                img_resized = cv2.resize(np.array(image), (224, 224))
-                heatmap_resized = cv2.resize(heatmap, (224, 224))
-                heatmap_colored = cv2.applyColorMap((heatmap_resized * 255).astype(np.uint8), cv2.COLORMAP_HOT)
-                overlay = cv2.addWeighted(img_resized, 0.6, heatmap_colored, 0.4, 0)
-                st.image(overlay, use_container_width=True, channels='BGR')
-                st.markdown("</div>", unsafe_allow_html=True)
+
+                st.image(
+                    overlay_rgb,
+                    caption="MRI + Grad-CAM overlay",
+                    use_container_width=True
+                )
+
+                st.markdown(
+                    "</div>",
+                    unsafe_allow_html=True
+                )
+
+            st.info(
+                "ℹ️ Grad-CAM highlights image regions that influenced the model's prediction. "
+                "It does not mark an exact tumor boundary or replace radiology interpretation."
+            )
+
         else:
-            st.warning("⚠️ Grad-CAM visualization could not be generated. Please try another image.")
+            st.warning(
+                "⚠️ Grad-CAM visualization could not be generated. Please try another valid MRI image."
+            )
 
 # ============================================================
 # TAB 2: PERFORMANCE METRICS
@@ -967,10 +1358,10 @@ with tab2:
     col1, col2, col3, col4 = st.columns(4, gap="medium")
     
     metrics_data = [
-        ("Test Accuracy", "82.06%", "#667eea"),
-        ("Macro Precision", "0.82", "#764ba2"),
-        ("Macro Recall", "0.82", "#f093fb"),
-        ("Macro F1-Score", "0.81", "#00cc44")
+        ("Test Accuracy", "90.19%", "#667eea"),
+        ("Macro Precision", "0.905", "#764ba2"),
+        ("Macro Recall", "0.902", "#f093fb"),
+        ("Macro F1-Score", "0.900", "#00cc44")
     ]
     
     for col, (label, value, color) in zip([col1, col2, col3, col4], metrics_data):
@@ -992,9 +1383,9 @@ with tab2:
     
     # Create performance table
     class_names_list = ["Glioma", "Meningioma", "No Tumor", "Pituitary"]
-    precision_vals = [0.89, 0.76, 0.85, 0.80]
-    recall_vals = [0.62, 0.68, 0.99, 0.99]
-    f1_vals = [0.73, 0.72, 0.91, 0.89]
+    precision_vals = [0.9592, 0.8431, 0.9153, 0.9014]
+    recall_vals = [0.7650, 0.8600, 1.0000, 0.9825]
+    f1_vals = [0.8512, 0.8515, 0.9558, 0.9402]
     
     table_data = {
         "Class": class_names_list,
@@ -1209,10 +1600,10 @@ with tab4:
         <br>✅ Real-time brain tumor detection
         <br>✅ 4-class classification system
         <br>✅ Explainable AI with Grad-CAM visualization
-        <br>✅ High accuracy (82.06% test accuracy)
+        <br>✅ Test accuracy: 90.19% on the project test set
         <br>✅ Fast inference with MobileNetV2
         <br>✅ Professional UI with interactive elements
-        <br>✅ Medical-grade performance metrics
+        <br>✅ Detailed research performance metrics
         </p>
         </div>
         """, unsafe_allow_html=True)
@@ -1263,10 +1654,10 @@ with tab4:
         
         <br><br>
         <strong style="color: #f093fb;">Performance:</strong>
-        <br>🔹 Test Accuracy: 82.06%
-        <br>🔹 Macro Precision: 0.82
-        <br>🔹 Macro Recall: 0.82
-        <br>🔹 Macro F1: 0.81
+        <br>🔹 Test Accuracy: 90.19%
+        <br>🔹 Macro Precision: 0.905
+        <br>🔹 Macro Recall: 0.902
+        <br>🔹 Macro F1: 0.900
         </p>
         </div>
         """, unsafe_allow_html=True)
